@@ -1,6 +1,6 @@
-import json
-
+from app.engine.checks.schema import jsonld_nodes, missing_properties, node_types
 from app.engine.types import CheckResult, PageContext
+from app.engine.urls import raw_path
 
 
 def check_heading_hierarchy(ctx: PageContext) -> CheckResult:
@@ -50,30 +50,30 @@ def check_structured_data(ctx: PageContext) -> CheckResult:
         return {**base, "status": "warn", "value": "none found",
                 "explanation": "No JSON-LD structured data. Structured data makes the page eligible for rich results (ratings, FAQs, breadcrumbs…).",
                 "fix": "Add a JSON-LD <script type=\"application/ld+json\"> block describing the page (Organization, Article, Product… — see schema.org)."}
-    types: list[str] = []
-    invalid = False
-    for el in blocks:
-        try:
-            parsed = json.loads(el.get_text())
-        except ValueError:
-            invalid = True
-            continue
-        top = parsed if isinstance(parsed, list) else [parsed]
-        # A single node may hold several entities under @graph.
-        nodes = []
-        for n in top:
-            graph = n.get("@graph") if isinstance(n, dict) else None
-            nodes.extend(graph if isinstance(graph, list) else [n])
-        for node in nodes:
-            t = node.get("@type") if isinstance(node, dict) else None
-            if isinstance(t, str):
-                types.append(t)
-            elif isinstance(t, list):
-                types.extend(x for x in t if isinstance(x, str))
+    _nodes, top, invalid = jsonld_nodes(ctx.soup)
+    types = list(dict.fromkeys(t for node in top for t in node_types(node)))
     if invalid:
         return {**base, "status": "fail", "value": "invalid JSON",
                 "explanation": "A JSON-LD block contains invalid JSON, so search engines ignore it entirely.",
                 "fix": "Validate the JSON-LD (e.g. with Google’s Rich Results Test) and fix the syntax error."}
-    return {**base, "status": "pass", "value": ", ".join(types) if types else "JSON-LD present",
-            "explanation": f"Valid JSON-LD structured data found{' declaring: ' + ', '.join(types) if types else ''}.",
+    gaps = []
+    for node in top:
+        kind, missing = missing_properties(node)
+        if missing:
+            gaps.append(f"{kind} without {', '.join(missing)}")
+    gaps = list(dict.fromkeys(gaps))
+    declared = ", ".join(types) if types else "JSON-LD present"
+    if not types:
+        return {**base, "status": "warn", "value": declared,
+                "explanation": "The JSON-LD blocks declare no @type, so search engines cannot tell what they describe.",
+                "fix": "Give each JSON-LD entity an @type from schema.org that fits the page (Organization, LocalBusiness, Product, Article, FAQPage…)."}
+    if gaps:
+        return {**base, "status": "warn", "value": f"{declared}; missing: {'; '.join(gaps)}",
+                "explanation": f"Structured data is present, but some entities lack the properties Google needs before it shows them as rich results: {'; '.join(gaps)}.",
+                "fix": "Add the missing properties with facts from the page, then confirm with Google’s Rich Results Test (search.google.com/test/rich-results)."}
+    tip = ""
+    if raw_path(ctx.final_url) not in ("", "/") and "BreadcrumbList" not in types:
+        tip = " On an inner page like this one, a BreadcrumbList also shows the page’s place in the site in search results."
+    return {**base, "status": "pass", "value": declared,
+            "explanation": f"Valid JSON-LD structured data found declaring: {declared}, with the properties rich results need.{tip}",
             "fix": "No change needed."}

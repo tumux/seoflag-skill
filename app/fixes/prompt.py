@@ -23,5 +23,6 @@ Per check:
 - lang: the <html lang="…"> opening tag.
 - link-profile: one snippet per generic anchor (up to 10), label = the current anchor text, code = the <a> tag with descriptive anchor text for its destination.
 - word-count: three to five sections the page should add, each as "## Heading" followed by a one-line brief of what to write; not the full prose.
+- llms-txt: a complete /llms.txt for the site, built only from this page: "# " + the site or business name, a "> " one-sentence summary of what it offers and to whom, a short paragraph of key facts stated on the page, then "## " sections listing the most important pages from page.links as "- [Name](absolute URL): one-line description". Label "/llms.txt", language "text"; the summary says to serve it as plain text at the site root.
 
 Snippet language: "html" for markup, "json" for bare JSON, "text" for outlines and briefs."""

@@ -1,8 +1,11 @@
 """The full-site scan: crawls up to MAX_PAGES pages of one site, found through its
 sitemap and its internal links, and reports the problems that repeat across
 pages, the ones a single-page check cannot see: duplicate titles and
-descriptions, thin pages, broken pages, redirect chains, missing canonicals,
-pages no internal link reaches, and sitemap entries that should not be there.
+descriptions, thin pages, broken pages, redirect chains, temporary redirects, hard-to-read
+URLs, missing canonicals,
+pages no internal link reaches, sitemap entries that should not be there, pages
+missing from the sitemap, pages too many clicks from the home page, links crawlers
+cannot follow, and language versions (hreflang) that do not link back.
 
 Every fetch passes the SSRF guard, like a single-page scan, and redirects are
 followed hop by hop. Unlike a single-page scan, which analyses the page the
@@ -12,9 +15,9 @@ BUDGET_S seconds, whichever comes first, and says which.
 """
 import asyncio
 import copy
-import gzip
 import re
 import time
+import zlib
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
@@ -22,8 +25,12 @@ from typing import Optional
 import httpx
 from bs4 import BeautifulSoup
 
+from app.engine.checks.address import TEMPORARY, url_problems
+from app.engine.checks.indexing import has_noindex
+from app.engine.checks.international import hreflang_links
 from app.engine.fetch_page import MAX_HTML_BYTES, decode_html, fetch_robots
-from app.engine.fetcher import FetchFailed, FetchTimeout, ScanFetcher, TooLarge
+from app.engine.bot_fetcher import BOT_NAME
+from app.engine.fetcher import FetchFailed, FetchTimeout, RobotsDisallowed, ScanFetcher, TooLarge
 from app.engine.robots import is_path_disallowed
 from app.engine.types import ScanError
 from app.engine.url_validation import ResolveIps, default_resolver, validate_scan_url
@@ -44,6 +51,9 @@ THIN_WORDS = 200
 MAX_EXAMPLES = 10
 MAX_GROUP_URLS = 6
 MAX_TITLE_CHARS = 160
+# Pages more clicks than this from the home page are reported as deep.
+MAX_DEPTH = 3
+MAX_UNCRAWLABLE_PER_PAGE = 20
 
 # Links to files, not pages: never fetched as pages.
 _FILE_EXT = re.compile(
@@ -88,9 +98,10 @@ class PageRecord:
     url: str
     final_url: str
     status: Optional[int] = None
-    error: Optional[str] = None  # timeout, unreachable, too_large, blocked_host, redirect_loop
+    error: Optional[str] = None  # timeout, unreachable, too_large, blocked_host, redirect_loop, robots_disallowed
     redirects: int = 0
     offsite: bool = False  # redirected to another site
+    temporary_redirect: bool = False  # a hop answered 302, 303 or 307
     html: bool = False
     title: Optional[str] = None
     description: Optional[str] = None
@@ -99,6 +110,10 @@ class PageRecord:
     h1_count: int = 0
     words: int = 0
     links: list = field(default_factory=list)
+    # hreflang code (lower case) -> absolute URL, as the page declares them.
+    hreflang: dict = field(default_factory=dict)
+    # Link-like elements crawlers cannot follow (no href, javascript:, "#" with onclick).
+    uncrawlable: list = field(default_factory=list)
     # Kept only when the crawl runs with keep_text (the Search Console content-gap check).
     h1: list = field(default_factory=list)
     headings: list = field(default_factory=list)
@@ -131,6 +146,30 @@ def page_text(soup: BeautifulSoup) -> dict:
             "text": re.sub(r"\s+", " ", body.get_text(" ")).strip()[:TEXT_CHARS] if body is not None else ""}
 
 
+def uncrawlable_links(soup: BeautifulSoup) -> list[str]:
+    """Labels of elements that act as links but give crawlers no URL to follow."""
+    out: list[str] = []
+
+    def label(el) -> str:
+        text = re.sub(r"\s+", " ", el.get_text(" ")).strip()
+        return (text or el.get("aria-label") or el.get("title") or el.name)[:60]
+
+    for a in soup.find_all("a"):
+        href = (a.get("href") or "").strip()
+        clickable = a.get("onclick") or (a.get("role") or "").lower() in ("link", "button") or a.get("data-href") or a.get("data-url")
+        if not a.has_attr("href"):
+            if clickable:
+                out.append(f"“{label(a)}”: <a> without href")
+        elif href.lower().startswith("javascript:"):
+            out.append(f"“{label(a)}”: javascript: link")
+        elif href in ("#", "") and clickable:
+            out.append(f"“{label(a)}”: href=\"#\" with a script")
+    for el in soup.select("[onclick]"):
+        if el.name != "a" and re.search(r"(location|window\.open)", el.get("onclick") or ""):
+            out.append(f"“{label(el)}”: <{el.name}> opens a page by script")
+    return list(dict.fromkeys(out))[:MAX_UNCRAWLABLE_PER_PAGE]
+
+
 def analyse_html(record: PageRecord, html: str, base: httpx.URL, keep_text: bool = False) -> None:
     soup = BeautifulSoup(html, "lxml")
     if keep_text:
@@ -149,6 +188,8 @@ def analyse_html(record: PageRecord, html: str, base: httpx.URL, keep_text: bool
     # An empty H1 tells a reader nothing; it counts as missing.
     record.h1_count = sum(1 for h in soup.select("h1") if h.get_text(strip=True))
     record.words = _visible_words(soup)
+    record.hreflang = {code.lower(): url for code, url in hreflang_links(soup, base) if url}
+    record.uncrawlable = uncrawlable_links(soup)
     seen: set = set()
     for a in soup.select("a[href]"):
         rel = " ".join(a.get("rel") or []).lower()
@@ -170,15 +211,30 @@ async def _fetch_text(fetcher: ScanFetcher, url: str, max_bytes: int, resolve_ip
         return None
     body = res.body
     if body[:2] == b"\x1f\x8b":
-        try:
-            body = gzip.decompress(body)[:max_bytes]
-        except OSError:
+        body = _gunzip_capped(body, max_bytes)
+        if body is None:
             return None
     return body.decode("utf-8", errors="replace")
 
 
-async def read_sitemaps(fetcher: ScanFetcher, roots: list[str], site: str, resolve_ips: ResolveIps) -> tuple[bool, list[str]]:
-    """(any sitemap found, page URLs on this site). Follows sitemap indexes, at most MAX_SITEMAPS files."""
+def _gunzip_capped(data: bytes, max_bytes: int) -> Optional[bytes]:
+    """A .xml.gz sitemap, decompressed only up to max_bytes: a small file that
+    expands to gigabytes (a gzip bomb) is treated as unreadable instead of filling
+    memory. None when it is corrupt or larger than the cap."""
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        out = d.decompress(data, max_bytes + 1)
+    except zlib.error:
+        return None
+    if len(out) > max_bytes or d.unconsumed_tail:
+        return None
+    return out
+
+
+async def read_sitemaps(fetcher: ScanFetcher, roots: list[str], site: str, resolve_ips: ResolveIps,
+                        complete: Optional[list] = None) -> tuple[bool, list[str]]:
+    """(any sitemap found, page URLs on this site). Follows sitemap indexes, at most MAX_SITEMAPS files.
+    When `complete` is a list, True or False is appended: whether every sitemap file was read in full."""
     queue = deque(dict.fromkeys(roots))
     fetched: set = set()
     found = False
@@ -202,6 +258,8 @@ async def read_sitemaps(fetcher: ScanFetcher, roots: list[str], site: str, resol
                 urls.setdefault(url, None)
                 if len(urls) >= MAX_SITEMAP_URLS:
                     break
+    if complete is not None:
+        complete.append(not queue and len(urls) < MAX_SITEMAP_URLS)
     return found, list(urls)
 
 
@@ -226,6 +284,10 @@ async def fetch_record(url: str, fetcher: ScanFetcher, site: str, resolve_ips: R
         except TooLarge:
             record.error = "too_large"
             return record
+        except RobotsDisallowed:
+            # A redirect into a path robots.txt keeps SEOFlagBot out of.
+            record.error = "robots_disallowed"
+            return record
         except FetchFailed:
             record.error = "unreachable"
             return record
@@ -237,6 +299,8 @@ async def fetch_record(url: str, fetcher: ScanFetcher, site: str, resolve_ips: R
                 record.error = "unreachable"
                 return record
             record.redirects = hop + 1
+            if res.status in TEMPORARY:
+                record.temporary_redirect = True
             record.final_url = nxt
             if _site_key(httpx.URL(nxt).host) != site:
                 record.offsite = True
@@ -247,6 +311,8 @@ async def fetch_record(url: str, fetcher: ScanFetcher, site: str, resolve_ips: R
         if 200 <= res.status < 300 and ("text/html" in content_type or "application/xhtml" in content_type):
             record.html = True
             analyse_html(record, decode_html(res.body, content_type), checked, keep_text)
+            if has_noindex(res.headers.get("x-robots-tag") or ""):
+                record.noindex = True
         return record
     record.error = "redirect_loop"
     return record
@@ -263,6 +329,8 @@ class CrawlResult:
     stopped: Optional[str]  # "page_limit", "time_limit" or None when every discovered page was crawled
     sources: dict  # url -> first page that linked to it
     max_pages: int = MAX_PAGES
+    # False when the sitemap was too big to read in full: "not in sitemap" is then not reported.
+    sitemap_complete: bool = True
 
 
 async def crawl_site(start: str, fetcher: ScanFetcher, *, resolve_ips: ResolveIps = default_resolver,
@@ -274,7 +342,8 @@ async def crawl_site(start: str, fetcher: ScanFetcher, *, resolve_ips: ResolveIp
 
     robots_txt = await fetch_robots(fetcher, origin(start_url), PROBE_TIMEOUT_S)
     roots = _SITEMAP_LINE.findall(robots_txt or "") or [f"{origin(start_url)}/sitemap.xml"]
-    sitemap_found, sitemap_list = await read_sitemaps(fetcher, roots, site, resolve_ips)
+    sitemap_complete: list = []
+    sitemap_found, sitemap_list = await read_sitemaps(fetcher, roots, site, resolve_ips, sitemap_complete)
     sitemap_urls = set(sitemap_list)
 
     seen: set = set()
@@ -284,7 +353,7 @@ async def crawl_site(start: str, fetcher: ScanFetcher, *, resolve_ips: ResolveIp
     sources: dict = {}
 
     def allowed(url: str) -> bool:
-        if robots_txt and is_path_disallowed(robots_txt, urlpath(url)):
+        if robots_txt and is_path_disallowed(robots_txt, urlpath(url), BOT_NAME):
             if url not in robots_blocked:
                 robots_blocked.append(url)
             return False
@@ -339,6 +408,10 @@ async def crawl_site(start: str, fetcher: ScanFetcher, *, resolve_ips: ResolveIp
                 record = await fetch_record(url, fetcher, site, resolve_ips, keep_text)
             finally:
                 in_flight -= 1
+            if record.error == "robots_disallowed":
+                if url not in robots_blocked:
+                    robots_blocked.append(url)
+                continue
             pages.append(record)
             if record.final_url != record.url and not record.offsite:
                 seen.add(record.final_url)
@@ -350,7 +423,7 @@ async def crawl_site(start: str, fetcher: ScanFetcher, *, resolve_ips: ResolveIp
     discovered = len(seen) - len([u for u in robots_blocked if u in seen])
     return CrawlResult(start_url=home, pages=pages, sitemap_found=sitemap_found, sitemap_urls=sitemap_urls,
                        robots_blocked=robots_blocked, discovered=discovered, stopped=stopped, sources=sources,
-                       max_pages=max_pages)
+                       max_pages=max_pages, sitemap_complete=bool(sitemap_complete and sitemap_complete[0]))
 
 
 # --- the findings ---
@@ -373,6 +446,9 @@ ISSUES = {
     "links-to-redirects": ("Internal links to redirects", "warn",
                            "Your own pages link to URLs that redirect. It costs an extra request on every click and dilutes the link.",
                            "Update these internal links to the final URL (often a trailing slash, http→https or www difference)."),
+    "temporary-redirects": ("Temporary redirects", "warn",
+                            "These URLs redirect with HTTP 302, 303 or 307, which tells search engines the move is temporary: they may keep the old URL in results and not pass its links to the new one.",
+                            "If the move is permanent, change each redirect to a 301 (or 308) in the server, CDN or CMS redirect settings, and link to the final URL."),
     "duplicate-descriptions": ("Duplicate meta descriptions", "warn",
                                "Several pages share one meta description, so their search snippets look identical and none of them stands out.",
                                "Write a specific description for each page, or build it in the template from the page's own content."),
@@ -388,9 +464,24 @@ ISSUES = {
     "missing-h1": ("Missing H1 headings", "warn",
                    "These pages have no H1, the heading that tells search engines and AI assistants what the page is about.",
                    "Give each page exactly one H1 that states its topic."),
+    "unreadable-urls": ("Hard-to-read URLs", "warn",
+                        "These pages have URLs that do not say what the page is about: query ids (?p=4829), numeric or random ids, capital letters, underscores, very long or deeply nested paths. Readable URLs get more clicks and tell search engines and AI assistants the topic.",
+                        "Use short, lowercase, hyphenated paths that name the topic, grouped by category (/services/roof-repair). 301-redirect old URLs to the new ones and update internal links, canonicals and the sitemap."),
     "orphan-pages": ("Orphan pages", "warn",
                      "These pages are in the sitemap, but none of the crawled pages links to them. Pages without internal links get little authority and are crawled rarely.",
                      "Link to each page from a relevant page, a category page or the navigation."),
+    "hreflang-errors": ("Language versions that do not link back", "warn",
+                        "These pages declare language versions (hreflang), but the other version does not link back, or points to a page that redirects, fails or is noindex. Google ignores hreflang pairs that are not confirmed both ways, so visitors may get the wrong language.",
+                        "On every language version, list all versions (itself included) with the same hreflang codes, using the final, indexable URL of each."),
+    "uncrawlable-links": ("Links crawlers cannot follow", "warn",
+                          "These pages have links or buttons that open pages by JavaScript, with no real URL in href. Search engines and AI crawlers only follow <a href=\"…\"> links, so the pages behind them are found late or never.",
+                          "Use real links: <a href=\"/page\">text</a>. Keep scripts for behaviour, not for navigation."),
+    "deep-pages": ("Pages too many clicks deep", "warn",
+                   f"These pages are more than {MAX_DEPTH} clicks from the home page. Search engines crawl deep pages less often and treat them as less important; visitors rarely reach them.",
+                   "Link important pages from the navigation, the home page or category hubs, so every page is within three clicks."),
+    "not-in-sitemap": ("Pages missing from the sitemap", "warn",
+                       "These indexable pages were found through links but are not in the XML sitemap, so search engines learn about them later and may treat them as less important.",
+                       "Add every indexable page to the sitemap; most CMS sitemap plugins do this when the page type is included."),
     "no-sitemap": ("No sitemap", "warn",
                    "No XML sitemap was found in robots.txt or at /sitemap.xml, so search engines find pages only by following links.",
                    "Publish /sitemap.xml listing every indexable page and reference it in robots.txt with a Sitemap: line."),
@@ -452,6 +543,8 @@ def summarise(crawl: CrawlResult) -> dict:
             flag("redirect-chains", r.url, f"{r.redirects} redirects before {_path(r.final_url, home)}")
         elif r.redirects == 1 and r.url in crawl.sources:
             flag("links-to-redirects", r.url, f"redirects to {_path(r.final_url, home)}{via(r.url)}")
+        if r.temporary_redirect and not r.offsite:
+            flag("temporary-redirects", r.url, f"temporary redirect to {_path(r.final_url, home)}{via(r.url)}")
 
     def duplicates(issue: str, attr: str) -> None:
         groups: dict = {}
@@ -475,9 +568,62 @@ def summarise(crawl: CrawlResult) -> dict:
             flag("thin-pages", r.final_url, f"{r.words} words")
         if r.h1_count == 0:
             flag("missing-h1", r.final_url, "no H1")
+        problems = url_problems(httpx.URL(r.final_url))
+        if problems:
+            flag("unreadable-urls", r.final_url, problems[0])
     for r in html_pages:
         if not r.canonical:
             flag("missing-canonicals", r.final_url, "no canonical tag")
+        if r.uncrawlable:
+            flag("uncrawlable-links", r.final_url, f"{len(r.uncrawlable)} · " + "; ".join(r.uncrawlable[:3]))
+
+    # Click depth: breadth-first from the home page over the crawled pages' links.
+    home_record = by_final.get(home) or by_final.get(home.rstrip("/"))
+    depth: dict = {}
+    if home_record is not None and home_record.html:
+        depth[home_record.final_url] = 0
+        frontier = [home_record]
+        while frontier:
+            nxt = []
+            for page in frontier:
+                for link in page.links:
+                    target = by_final.get(redirected_to.get(link, link))
+                    if target is not None and target.html and target.final_url not in depth:
+                        depth[target.final_url] = depth[page.final_url] + 1
+                        nxt.append(target)
+            frontier = nxt
+    for r in indexable:
+        d = depth.get(r.final_url)
+        if d is not None and d > MAX_DEPTH:
+            flag("deep-pages", r.final_url, f"{d} clicks from the home page")
+
+    if crawl.sitemap_found and crawl.sitemap_complete:
+        listed = {u.rstrip("/") for u in crawl.sitemap_urls}
+        for r in indexable:
+            if r.url.rstrip("/") not in listed and r.final_url.rstrip("/") not in listed:
+                flag("not-in-sitemap", r.final_url, f"not in the sitemap{via(r.url)}")
+
+    # hreflang: every version a page names must name it back.
+    # A URL that was requested answers as its record says (redirect or not); a URL only
+    # reached as a redirect target is the final page itself.
+    by_start = {r.url.rstrip("/"): r for r in records}
+    by_end = {r.final_url.rstrip("/"): r for r in records if r.html}
+    for r in html_pages:
+        mine = r.final_url.rstrip("/")
+        for code, url in r.hreflang.items():
+            key = url.rstrip("/")
+            other = by_start.get(key) or by_end.get(key)
+            if other is None or key == mine:
+                continue
+            redirects = other.redirects and other.url.rstrip("/") == key and other.final_url.rstrip("/") != key
+            if other.error or (other.status and other.status >= 400 and not other.redirects):
+                flag("hreflang-errors", r.final_url, f"“{code}” points to a broken page {_path(url, home)}")
+            elif redirects:
+                flag("hreflang-errors", r.final_url, f"“{code}” points to a redirect {_path(url, home)}")
+            elif other.noindex:
+                flag("hreflang-errors", r.final_url, f"“{code}” points to a noindex page {_path(url, home)}")
+            elif other.html and mine not in {u.rstrip("/") for u in other.hreflang.values()}:
+                flag("hreflang-errors", r.final_url, f"“{code}” version {_path(url, home)} does not link back")
 
     record_for = {r.url: r for r in records}
     for url in sorted(crawl.sitemap_urls):

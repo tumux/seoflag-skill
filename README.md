@@ -6,14 +6,16 @@ the paid reports on [seoflag.com](https://seoflag.com).
 
 Ask Claude "seoflag scan https://example.com" and you get:
 
-- **SEO score (0–100)** from 19 checks: title, meta description, H1, HTTPS,
-  viewport, image alts, heading outline, canonical, meta robots, robots.txt,
-  sitemap, Open Graph (with a real og:image probe), Twitter card, JSON-LD,
-  lang, favicon, content length, text/HTML ratio, link profile.
+- **SEO score (0–100)** from 40 checks: titles and descriptions, headings,
+  indexing rules (robots.txt, sitemap, meta robots, X-Robots-Tag, canonical,
+  redirects, readable URLs), Open Graph and Twitter cards with a real image
+  probe, structured data, trust signals, images (formats, sizes, alt text,
+  photos hidden behind JavaScript), content without JavaScript, content depth,
+  and how quotable the page is for AI answers.
 - **AI readiness (0–100)**: whether GPTBot, ClaudeBot, PerplexityBot,
-  Google-Extended and other AI crawlers may read the page, whether
-  `/llms.txt` exists, and whether `noindex` / `nosnippet` / `noai` hide it
-  from AI answers.
+  Google-Extended, Bingbot and other crawlers may read the page, whether
+  `/llms.txt` exists, whether `noindex` / `nosnippet` / `noai` hide it from AI
+  answers, and whether AI agents can use it.
 - **Mobile performance** (optional): score, LCP, CLS, INP from Google
   PageSpeed Insights.
 - **Full-site crawl**: broken pages, duplicate titles and descriptions, thin

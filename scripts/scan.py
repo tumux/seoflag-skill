@@ -1,7 +1,7 @@
-"""SEOFlag, run locally: the same 19 checks, score and Markdown brief as the paid
-report, plus AI-readiness checks and (optionally) mobile performance.
+"""SEOFlag, run locally: the same 40 checks (35 SEO + 5 AI readiness), score and
+Markdown brief as the paid report, plus (optionally) mobile performance.
 
-It imports the production analyzer shipped in this repository (app/engine), so a local
+It imports the production analyzer from this repository (app/engine), so a local
 scan and a seoflag.com scan always agree. Nothing here needs an account, a card,
 Firestore, Stripe or Gemini: the written fixes are left to the Claude Code
 session that runs this script (see ../SKILL.md).
@@ -36,129 +36,49 @@ sys.path.insert(0, str(_backend_root()))
 
 import httpx  # noqa: E402
 
-from app.engine import fetch_page as _fetch_page, run_scan as _run_scan, share_image as _share_image  # noqa: E402
+from app.engine import fetch_page as _fetch_page, run_scan as _run_scan, script_probe as _script_probe, share_image as _share_image  # noqa: E402
 from app.engine.fetcher import ScraplingFetcher  # noqa: E402
-from app.engine.robots import is_path_disallowed  # noqa: E402
+from app.engine.score import compute_score  # noqa: E402
 from app.engine.types import ScanError  # noqa: E402
-from app.engine.urls import origin, parse_url, raw_path  # noqa: E402
+from app.engine.urls import parse_url  # noqa: E402
 from app.psi import fetch_psi_results  # noqa: E402
 from app import report as _report  # noqa: E402
 from app.report import build_report_markdown  # noqa: E402
 
-# The crawlers behind AI search and assistants.
-AI_CRAWLERS = [
-    ("GPTBot", "OpenAI", "training data for ChatGPT models"),
-    ("OAI-SearchBot", "OpenAI", "ChatGPT search results"),
-    ("ChatGPT-User", "OpenAI", "pages ChatGPT opens for a user"),
-    ("ClaudeBot", "Anthropic", "training data for Claude"),
-    ("Claude-SearchBot", "Anthropic", "Claude search results"),
-    ("Claude-User", "Anthropic", "pages Claude opens for a user"),
-    ("PerplexityBot", "Perplexity", "Perplexity search index"),
-    ("Perplexity-User", "Perplexity", "pages Perplexity opens for a user"),
-    ("Google-Extended", "Google", "Gemini and Vertex AI grounding"),
-    ("Applebot-Extended", "Apple", "Apple Intelligence"),
-    ("CCBot", "Common Crawl", "an open dataset many models train on"),
-]
-AI_WEIGHT = {"ai-crawlers": 3, "llms-txt": 1, "ai-snippet-directives": 2}
+
+_ALLOW_PRIVATE = False  # set by --allow-private; the fetcher's connection guard follows it
 
 
 def _allow_private_hosts():
     """For scanning a dev server (localhost, LAN). Replaces the SSRF guard, which
     exists to protect the hosted service, with a plain scheme check."""
+    global _ALLOW_PRIVATE
+    _ALLOW_PRIVATE = True
     async def permissive(value, resolve_ips=None):
         trimmed = value.strip()
         url = parse_url(trimmed if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", trimmed) else f"http://{trimmed}")
         if url.scheme not in ("http", "https"):
             raise ScanError("invalid_url", "Only http and https URLs can be scanned.")
         return url
-    for mod in (_fetch_page, _run_scan, _share_image):
+    for mod in (_fetch_page, _run_scan, _share_image, _script_probe):
         mod.validate_scan_url = permissive
-
-
-async def _get_text(fetcher, url: str):
-    try:
-        res = await fetcher.get(url, timeout_s=5.0, max_bytes=512 * 1024)
-    except Exception:  # noqa: BLE001 — unreachable means "not there" for these probes
-        return None, None
-    return res.status, res
-
-
-def _ai_checks(final_url: httpx.URL, robots_txt, headers: dict, html_meta: str, llms) -> list[dict]:
-    path = raw_path(final_url)
-    blocked = [name for name, _, _ in AI_CRAWLERS if robots_txt and is_path_disallowed(robots_txt, path, name)]
-    named = [name for name, _, _ in AI_CRAWLERS
-             if robots_txt and re.search(rf"^\s*user-agent\s*:\s*{re.escape(name)}\s*$", robots_txt, re.I | re.M)]
-    base = {"id": "ai-crawlers", "name": "AI crawler access", "tier": "ai", "weight": AI_WEIGHT["ai-crawlers"]}
-    if blocked:
-        detail = "; ".join(f"{n} ({o}: {w})" for n, o, w in AI_CRAWLERS if n in blocked)
-        crawlers = {"status": "fail" if len(blocked) >= 4 else "warn",
-                    "value": f"{len(blocked)}/{len(AI_CRAWLERS)} blocked: {', '.join(blocked)}",
-                    "explanation": f"robots.txt stops these AI crawlers from reading this page: {detail}. "
-                                   "A page the assistants cannot read is a page they cannot quote or recommend.",
-                    "fix": "In robots.txt add a group per crawler you want, e.g. \"User-agent: OAI-SearchBot\" + \"Allow: /\", "
-                           "and remove the Disallow rules that cover this path. Keep training bots blocked only if that is a deliberate choice."}
-    else:
-        crawlers = {"status": "pass", "value": f"all {len(AI_CRAWLERS)} allowed" + (f" ({len(named)} named explicitly)" if named else ""),
-                    "explanation": "No AI search or assistant crawler is blocked from this page by robots.txt.",
-                    "fix": "No change needed." if named else
-                    "Optional: name the AI crawlers in robots.txt with explicit Allow groups so the welcome is not only implied by '*'."}
-    out = [{**base, **crawlers}]
-
-    status, res = llms
-    base = {"id": "llms-txt", "name": "llms.txt", "tier": "ai", "weight": AI_WEIGHT["llms-txt"]}
-    text = res.body.decode("utf-8", errors="replace") if res is not None and status and 200 <= status < 300 else ""
-    ctype = res.headers.get("content-type", "") if res is not None else ""
-    if text and "html" not in ctype and text.lstrip().startswith("#"):
-        out.append({**base, "status": "pass", "value": f"present ({len(text)} chars)",
-                    "explanation": "/llms.txt gives AI assistants a plain-Markdown brief of the site (https://llmstxt.org).",
-                    "fix": "No change needed. Keep it in step with pricing and product facts."})
-    else:
-        why = "not found" if not text else "not a Markdown file"
-        out.append({**base, "status": "warn", "value": why,
-                    "explanation": "No usable /llms.txt. It is a cheap way to tell assistants, in your own words, what the site is, who it is for and which pages matter.",
-                    "fix": "Serve /llms.txt as text/plain Markdown: '# Site name', a '> one-line summary', then sections with links to key pages, pricing and FAQ."})
-
-    xrt = str(headers.get("x-robots-tag", "")).lower()
-    directives = f"{html_meta.lower()} {xrt}"
-    restrictive = [d for d in ("noindex", "nosnippet", "noai", "noimageai", "max-snippet:0") if d in directives]
-    base = {"id": "ai-snippet-directives", "name": "AI snippet directives", "tier": "ai", "weight": AI_WEIGHT["ai-snippet-directives"]}
-    if restrictive:
-        out.append({**base, "status": "fail", "value": ", ".join(restrictive),
-                    "explanation": "Meta robots or the X-Robots-Tag header tell search and AI systems not to show or reuse this page's text, so it cannot appear in AI answers.",
-                    "fix": "Remove " + ", ".join(restrictive) + " from the meta robots tag and the X-Robots-Tag header unless the page must stay out of results."})
-    else:
-        out.append({**base, "status": "pass", "value": "none restrictive",
-                    "explanation": "Nothing in meta robots or X-Robots-Tag stops search or AI systems from quoting this page.",
-                    "fix": "No change needed."})
-    return out
 
 
 async def scan(url: str, *, psi: bool) -> dict:
     created = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    async with ScraplingFetcher() as fetcher:
-        captured = {}
-        real_build = _fetch_page.build_page_context
-
-        async def build_and_keep(*a, **kw):
-            ctx = await real_build(*a, **kw)
-            captured["ctx"] = ctx
-            return ctx
-        _run_scan.build_page_context = build_and_keep
+    async with ScraplingFetcher(allow_private=_ALLOW_PRIVATE) as fetcher:
         try:
             outcome = await _run_scan.run_scan(url, fetcher)
         except ScanError as e:
             return {"ok": False, "url": url, "errorCode": e.code, "error": e.message}
-        ctx = captured["ctx"]
-        llms = await _get_text(fetcher, f"{origin(ctx.final_url)}/llms.txt")
-
-    meta = ctx.soup.select_one('head meta[name="robots"]')
-    ai = _ai_checks(ctx.final_url, ctx.robots_txt, {k.lower(): v for k, v in ctx.headers.items()},
-                    (meta.get("content") or "") if meta else "", llms)
-    ai_total = sum(c["weight"] for c in ai)
-    ai_score = round(sum(c["weight"] * {"pass": 1, "warn": 0.5, "fail": 0}[c["status"]] for c in ai) / ai_total * 100)
+    # The AI-readiness checks run in the engine (app/engine/checks/ai.py) and count in the score;
+    # here they are also shown as their own section with their own sub-score.
+    ai = [c for c in outcome.results if c.get("group") == "ai"]
+    seo = [c for c in outcome.results if c.get("group") != "ai"]
+    ai_score = compute_score(ai)
 
     report = {"ok": True, "url": url, "finalUrl": outcome.final_url, "createdAt": created,
-              "score": outcome.score, "checks": outcome.results, "aiScore": ai_score, "aiChecks": ai,
+              "score": outcome.score, "checks": seo, "aiScore": ai_score, "aiChecks": ai,
               "extract": outcome.extract, "psi": None, "psiError": None}
     if psi:
         key = os.environ.get("PSI_API_KEY", "")

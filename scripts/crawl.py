@@ -37,7 +37,7 @@ def allow_private_hosts() -> None:
 
 
 async def crawl(url: str, *, max_pages: int, budget_s: float) -> dict:
-    async with ScraplingFetcher() as fetcher:
+    async with ScraplingFetcher(allow_private=_scan._ALLOW_PRIVATE) as fetcher:
         try:
             return await site_crawl.run_site_scan(url, fetcher, max_pages=max_pages, budget_s=budget_s)
         except ScanError as e:

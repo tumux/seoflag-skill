@@ -1,3 +1,5 @@
+import re
+
 from app.engine.robots import is_path_disallowed
 from app.engine.types import CheckResult, PageContext
 from app.engine.urls import parse_url, raw_path
@@ -26,17 +28,33 @@ def check_canonical(ctx: PageContext) -> CheckResult:
     return {**base, "status": "pass", "value": href, "explanation": "An absolute canonical URL is declared.", "fix": "No change needed."}
 
 
+def has_noindex(value: str) -> bool:
+    """True when a robots directive list ("noindex, nofollow", "googlebot: noindex",
+    "none") tells crawlers not to index the page."""
+    return any(t in ("noindex", "none") for t in re.split(r"[\s,:;]+", value.lower()))
+
+
 def check_meta_robots(ctx: PageContext) -> CheckResult:
-    el = ctx.soup.select_one('head meta[name="robots"]')
-    content = ((el.get("content") if el else None) or "").lower()
-    noindex = "noindex" in content
-    return {"id": "meta-robots", "name": "Meta robots", "tier": "paid", "weight": 3,
-            "status": "fail" if noindex else "pass",
-            "value": content or "not set (defaults to index, follow)",
-            "explanation": "The page carries a noindex directive — search engines are told NOT to index it at all." if noindex
-            else "The page is indexable (no noindex directive).",
-            "fix": "Remove noindex from the meta robots tag (or the X-Robots-Tag header) if this page should rank." if noindex
-            else "No change needed."}
+    metas = ctx.soup.select('head meta[name="robots" i], head meta[name="googlebot" i]')
+    content = " ".join((m.get("content") or "") for m in metas).lower().strip()
+    meta_noindex = has_noindex(content)
+    header = (ctx.headers.get("x-robots-tag") or "").strip()
+    header_noindex = has_noindex(header)
+    base = {"id": "meta-robots", "name": "Meta robots", "tier": "paid", "weight": 3}
+    if header_noindex:
+        return {**base, "status": "fail", "value": f"X-Robots-Tag: {header}",
+                "explanation": "The server sends an X-Robots-Tag header with noindex. Search engines will not index this page, even though nothing in the HTML says so.",
+                "fix": "Remove noindex from the X-Robots-Tag header in the server, CDN or plugin config (look for it in .htaccess, nginx add_header, Cloudflare rules or an SEO plugin) if this page should rank."}
+    if meta_noindex:
+        return {**base, "status": "fail", "value": content,
+                "explanation": "The page carries a noindex directive — search engines are told NOT to index it at all.",
+                "fix": "Remove noindex from the meta robots tag if this page should rank."}
+    value = content or "not set (defaults to index, follow)"
+    if header:
+        value += f"; X-Robots-Tag: {header}"
+    return {**base, "status": "pass", "value": value,
+            "explanation": "The page is indexable: no noindex in a meta robots tag or the X-Robots-Tag header.",
+            "fix": "No change needed."}
 
 
 def check_robots_txt(ctx: PageContext) -> CheckResult:

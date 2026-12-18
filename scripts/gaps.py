@@ -65,7 +65,7 @@ LOCAL_MAX_PAGES = 1000
 # --- the crawl, keeping each page's text ---
 
 async def crawl_pages(url: str, *, max_pages: int, budget_s: float) -> dict:
-    async with ScraplingFetcher() as fetcher:
+    async with ScraplingFetcher(allow_private=_scan._ALLOW_PRIVATE) as fetcher:
         crawl = await site_crawl.crawl_site(url, fetcher, max_pages=max_pages, budget_s=budget_s, keep_text=True)
     return {"pagesCrawled": len(crawl.pages), "stopped": crawl.stopped, "pages": crawled_pages(crawl)}
 
